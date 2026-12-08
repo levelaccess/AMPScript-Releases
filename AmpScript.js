@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The AMP Script - Adds some much needed functionality to AMP.
 // @namespace    http://tampermonkey.net/
-// @version      7.4.0
+// @version      7.5.0
 // @description  The AMP Script - Adds some much needed functionality to AMP.
 // @author       Level Access
 // @match        *.levelaccess.net/index.php*
@@ -17,6 +17,7 @@
 // @grant        GM_download
 // @homepage     https://levelaccess.atlassian.net/wiki/spaces/CXD/pages/1128236226/The+AMP+Script+Tampermonkey
 // @connect      self
+// @connect      la-client-aws-amp-uploads.s3.amazonaws.com
 // @updateURL    https://raw.githubusercontent.com/levelaccess/AMPScript-Releases/main/AmpScript.js
 // @downloadURL  https://raw.githubusercontent.com/levelaccess/AMPScript-Releases/main/AmpScript.js
 // @supportURL   https://level-access.slack.com/messages/CK79W4PPU/
@@ -13887,6 +13888,7 @@ function testModuleAlternate() {
 //   https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js
 
 const {
+  buildInstancesApiRequestBody,
   retrieveAndDownloadViolationInstancesExcelFile,
   addAllViolationInstancesReportsLinksOnReportDashboardPage,
   interceptAllViolationInstancesReportClickOnReportDashboardPage
@@ -14218,6 +14220,34 @@ const {
         .map((part) => encodeURIComponent(part).replaceAll("%2B", "+"))
         .join("="))
       .join("&");
+  }
+
+  // Build the /api/instances request body from the captured DataTables params above.
+  //   columnSearch: { <column name>: <search value> }, e.g. { module_name: "123,456" }
+  //   excel: true for the server-built .xlsx (mode[name]=excel), false for JSON.
+  function buildInstancesApiRequestBody({ columnSearch = {}, excel = true, fileName } = {}) {
+    const params = new URLSearchParams(encodeBody(requestOptions.body));
+    const columnIndexByName = new Map();
+    for (const [key, value] of params) {
+      const match = key.match(/^columns\[(\d+)\]\[name\]$/);
+      if (match) columnIndexByName.set(value, match[1]);
+    }
+
+    Object.entries(columnSearch).forEach(([columnName, searchValue]) => {
+      const columnIndex = columnIndexByName.get(columnName);
+      if (columnIndex === undefined) {
+        throw new Error(`The /api/instances request has no column named "${columnName}".`);
+      }
+      params.set(`columns[${columnIndex}][search][value]`, String(searchValue));
+    });
+
+    if (excel) {
+      if (fileName) params.set("mode[fileName]", fileName);
+    } else {
+      params.delete("mode[name]");
+      params.delete("mode[fileName]");
+    }
+    return params.toString();
   }
 
   function imageDataToBase64(imageData) {
@@ -15281,11 +15311,739 @@ const {
   }
 
   return {
+    buildInstancesApiRequestBody,
     retrieveAndDownloadViolationInstancesExcelFile,
     addAllViolationInstancesReportsLinksOnReportDashboardPage,
     interceptAllViolationInstancesReportClickOnReportDashboardPage
   };
 }(dataAllBPs, dataSuccessCriteria, dataEN301549, dataSection508Revised));
+/* VIEW MODULE: "Export module with screenshots" button.
+   Downloads a .zip holding AMP's own Excel export of this module's confirmed instances
+   plus one <instance_id>.<ext> screenshot per instance. Nothing is shown on the page;
+   problems are logged to the browser console.
+
+   - The Excel file and the JSON instance list both come from /api/instances, with
+     the same DataTables params AMP's downloadTable() sends (see
+     buildInstancesApiRequestBody in GetViolationInstancesExcelFile.js).
+   - Screenshot links are S3 links signed at request time and they expire after
+     about an hour, so the screenshots are downloaded right after the JSON is fetched.
+   - S3 sends no CORS headers for AMP, so the screenshots are fetched with
+     GM_xmlhttpRequest (needs @connect la-client-aws-amp-uploads.s3.amazonaws.com).
+   - The zip is built with fflate, which the script already @requires. */
+
+// Search value for the "instance_state" column that selects confirmed instances
+// (what the report-level Excel export sends).
+const EXPORT_MODULE_CONFIRMED_STATE = "0";
+const EXPORT_MODULE_SCREENSHOT_CONCURRENCY = 4;
+const EXPORT_MODULE_LIST_PAGE_SIZE = 100;
+const EXPORT_MODULE_LOG_PREFIX = "[AMPScript Export module with screenshots]";
+
+function exportModuleSafeFileName(name) {
+  return (
+    String(name)
+      .replace(/[\x00-\x1F\x7F]/g, "")
+      .replace(/[<>:"/\\|?*]/g, "_")
+      .replace(/[\s.]+$/, "")
+      .trim()
+      .substring(0, 150) || "module"
+  );
+}
+
+// Instance IDs linked from the Confirmed panel (view_instance.php?instance_id=…).
+function exportModuleVisibleInstanceIds(panel) {
+  const ids = new Set();
+  panel.querySelectorAll('a[href*="instance_id="]').forEach((link) => {
+    const match = link.getAttribute("href").match(/[?&]instance_id=(\d+)/);
+    if (match) ids.add(match[1]);
+  });
+  return ids;
+}
+
+async function exportModulePostInstances(reportID, body) {
+  const response = await fetch(
+    `/api/instances?reportID=${encodeURIComponent(reportID)}`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`/api/instances returned HTTP ${response.status}`);
+  }
+  return response;
+}
+
+// Every http(s) link in a string (bare, or inside HTML), with entities such as &amp; decoded.
+function exportModuleUrlsIn(value) {
+  if (typeof value !== "string" || !value) return [];
+  const textarea = document.createElement("textarea");
+  textarea.innerHTML = value;
+  return textarea.value.match(/https?:\/\/[^\s"'()<>]+/gi) || [];
+}
+
+// AMP stores a small "thumb_<name>" copy next to each full-size upload.
+function exportModuleIsThumbnailUrl(url) {
+  try {
+    return /\/thumb_[^/]*$/.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+// Full-size screenshot links on the page, by instance ID. In each table row the thumbnail
+// <img> is wrapped in a link to the full-size file.
+function exportModulePageScreenshotUrls(panel) {
+  const urls = new Map();
+  panel.querySelectorAll("tr").forEach((row) => {
+    const idMatch = row
+      .querySelector('a[href*="instance_id="]')
+      ?.getAttribute("href")
+      .match(/[?&]instance_id=(\d+)/);
+    const fullSize = Array.from(row.querySelectorAll('a[href*="/uploads/"]'))
+      .map((link) => link.href)
+      .find((href) => !exportModuleIsThumbnailUrl(href));
+    if (idMatch && fullSize) urls.set(idMatch[1], fullSize);
+  });
+  return urls;
+}
+
+// Only links into AMP's uploads count as screenshots; descriptions and notes can hold any
+// other link (an SVG xmlns, a site under test), which must never be fetched.
+function exportModuleIsUploadUrl(url) {
+  try {
+    const { hostname, pathname } = new URL(url);
+    return hostname === "la-client-aws-amp-uploads.s3.amazonaws.com" || pathname.includes("/uploads/");
+  } catch {
+    return false;
+  }
+}
+
+// The full-size screenshot for an instance: a full-size link in AMP's JSON if it has one
+// (freshly signed), then the one on the page, then the thumbnail as a last resort.
+function exportModuleScreenshotUrl(row, pageUrls) {
+  const jsonUrls = Object.values(row).flatMap(exportModuleUrlsIn).filter(exportModuleIsUploadUrl);
+  return (
+    jsonUrls.find((url) => !exportModuleIsThumbnailUrl(url)) ||
+    pageUrls.get(String(row.instance_id)) ||
+    jsonUrls[0] ||
+    ""
+  );
+}
+
+// fflate's zipSync treats any value that isn't *its own* Uint8Array as a folder, and in
+// Tampermonkey's sandbox that check can fail for arrays made here. Copy the bytes into
+// fflate's Uint8Array type so every file is stored as a file.
+function exportModuleZipEntry(bytes) {
+  const FflateUint8Array = fflate.strToU8("").constructor;
+  return new FflateUint8Array(bytes);
+}
+
+// AMP's "Excel" export isn't always an .xlsx file, so name it by its first bytes:
+// "PK" is a zipped .xlsx; anything else (old binary .xls, or an HTML table) opens as .xls.
+function exportModuleExcelExtension(bytes) {
+  return bytes[0] === 0x50 && bytes[1] === 0x4b ? "xlsx" : "xls";
+}
+
+function exportModuleImageExtension(contentType, url) {
+  const byType = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+  const type = (contentType || "").split(";")[0].trim().toLowerCase();
+  if (byType[type]) return byType[type];
+  const pathExt = new URL(url).pathname.match(/\.(png|jpe?g|gif|webp)$/i);
+  return pathExt ? pathExt[1].toLowerCase().replace("jpeg", "jpg") : "png";
+}
+
+function exportModuleDownloadImage(url) {
+  return new Promise((resolve, reject) => {
+    GM_xmlhttpRequest({
+      method: "GET",
+      url,
+      responseType: "arraybuffer",
+      timeout: 60000,
+      onload: async (res) => {
+        try {
+          if (res.status < 200 || res.status >= 300 || !res.response) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          // Depending on the Tampermonkey version the body arrives as an ArrayBuffer or a Blob.
+          let body = res.response;
+          if (typeof body.arrayBuffer === "function") body = await body.arrayBuffer();
+          const bytes = new Uint8Array(body);
+          if (!bytes.length) throw new Error("empty response");
+          const contentType = (res.responseHeaders.match(/^content-type:\s*(.+)$/im) || [])[1];
+          resolve({ bytes, contentType });
+        } catch (error) {
+          reject(error);
+        }
+      },
+      // Tampermonkey also reports a blocked domain this way (XHR Security blacklist, or a
+      // "cross-origin resource" prompt that was denied).
+      onerror: (res) => {
+        reject(new Error(`network error or blocked by Tampermonkey${res?.error ? ` (${res.error})` : ""}`));
+      },
+      ontimeout: () => reject(new Error("timed out")),
+    });
+  });
+}
+
+// Run worker over items, at most `limit` at a time.
+// Built with a plain loop on purpose: AMP's page replaces Array.from with a version that
+// ignores the mapping function, so Array.from({ length }, fn) never calls fn there.
+async function exportModuleRunPool(items, limit, worker) {
+  let next = 0;
+  const runner = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      await worker(items[index], index);
+    }
+  };
+  const runners = [];
+  for (let i = 0; i < Math.min(limit, items.length); i += 1) runners.push(runner());
+  await Promise.all(runners);
+}
+
+function exportModuleSaveFile(fileName, bytes, type) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([bytes], { type }));
+  link.download = fileName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+// Fetch the instance list, its screenshots and AMP's Excel file, and save them as one zip.
+//   columnSearch: /api/instances column filters (see buildInstancesApiRequestBody)
+//   zipName / excelName: file names without extension
+//   pageUrls: Map of instance ID to a full-size screenshot link found on the page (fallback)
+//   checkRows(rows): throws if AMP's list isn't the one expected
+//   onProgress({ phase, done, total }): phase is "list", "screenshots", "excel" or "zip"
+//   signal: an AbortSignal; aborting stops the export before the next screenshot or step
+async function exportInstancesWithScreenshots({
+  reportID,
+  columnSearch,
+  zipName,
+  excelName,
+  pageUrls = new Map(),
+  checkRows = () => {},
+  onProgress = () => {},
+  signal,
+}) {
+  if (typeof fflate === "undefined") {
+    throw new Error("fflate did not load (check the script's @require list).");
+  }
+  if (typeof GM_xmlhttpRequest !== "function") {
+    throw new Error("GM_xmlhttpRequest is not granted to the script.");
+  }
+  if (!reportID) {
+    throw new Error("Could not find the report ID on the page.");
+  }
+  const stopIfCancelled = () => {
+    if (signal?.aborted) throw new DOMException("Export cancelled.", "AbortError");
+  };
+
+  // 1. Instance list (JSON) first, so the signed image links are as fresh as possible.
+  onProgress({ phase: "list" });
+  // Fetched in pages: one request for a whole large report can fail partway through.
+  const rows = [];
+  for (let start = 0; ; start += EXPORT_MODULE_LIST_PAGE_SIZE) {
+    stopIfCancelled();
+    const params = new URLSearchParams(buildInstancesApiRequestBody({ columnSearch, excel: false }));
+    params.set("start", String(start));
+    params.set("length", String(EXPORT_MODULE_LIST_PAGE_SIZE));
+    const page = (await (await exportModulePostInstances(reportID, params.toString())).json()).data || [];
+    rows.push(...page);
+    if (page.length < EXPORT_MODULE_LIST_PAGE_SIZE) break;
+  }
+  checkRows(rows);
+  if (!rows.length) throw new Error("There are no confirmed instances to export.");
+  stopIfCancelled();
+
+  // 2. Screenshots, a few at a time, before the signed links expire.
+  const files = {};
+  const failures = [];
+  const screenshotUrls = new Map(rows.map((row) => [row, exportModuleScreenshotUrl(row, pageUrls)]));
+  const withImages = rows.filter((row) => screenshotUrls.get(row));
+  let done = 0;
+  onProgress({ phase: "screenshots", done, total: withImages.length });
+  await exportModuleRunPool(withImages, EXPORT_MODULE_SCREENSHOT_CONCURRENCY, async (row) => {
+    stopIfCancelled();
+    const url = screenshotUrls.get(row);
+    try {
+      const { bytes, contentType } = await exportModuleDownloadImage(url);
+      files[`${row.instance_id}.${exportModuleImageExtension(contentType, url)}`] = exportModuleZipEntry(bytes);
+    } catch (error) {
+      failures.push(`${row.instance_id}: ${error.message}`);
+    }
+    done += 1;
+    onProgress({ phase: "screenshots", done, total: withImages.length });
+  });
+  stopIfCancelled();
+
+  // 3. AMP's own Excel file, with the same filters.
+  onProgress({ phase: "excel" });
+  // Without the Thumbnail column: the screenshots are in the zip anyway, and AMP fails to
+  // build the file for a large report when it embeds them.
+  const excelParams = new URLSearchParams(
+    buildInstancesApiRequestBody({ columnSearch, excel: true, fileName: excelName })
+  );
+  for (const [key, value] of [...excelParams]) {
+    const match = value === "thumbnail" && key.match(/^columns\[(\d+)\]\[name\]$/);
+    if (match) excelParams.set(`columns[${match[1]}][visible]`, "false");
+  }
+  const excelResponse = await exportModulePostInstances(reportID, excelParams.toString());
+  const excelType = excelResponse.headers.get("content-type") || "";
+  if (/text\/html|application\/json/i.test(excelType)) {
+    throw new Error("AMP didn't send an Excel file. Your session may have expired; reload the page and try again.");
+  }
+  const excelBytes = new Uint8Array(await excelResponse.arrayBuffer());
+  files[`${excelName}.${exportModuleExcelExtension(excelBytes)}`] = exportModuleZipEntry(excelBytes);
+  stopIfCancelled();
+
+  if (failures.length) {
+    files["missing screenshots.txt"] = fflate.strToU8(
+      `These screenshots could not be downloaded:\r\n${failures.join("\r\n")}\r\n`
+    );
+  }
+
+  // 4. Zip, check the zip holds every file, and save.
+  onProgress({ phase: "zip" });
+  const zipBytes = fflate.zipSync(files);
+  const zipped = fflate.unzipSync(zipBytes);
+  const missingFromZip = Object.keys(files).filter((name) => !zipped[name]?.length);
+  if (missingFromZip.length) {
+    throw new Error(`The zip came out without ${missingFromZip.join(", ")}.`);
+  }
+  exportModuleSaveFile(`${zipName}.zip`, zipBytes, "application/zip");
+
+  if (failures.length) {
+    console.error(`${EXPORT_MODULE_LOG_PREFIX} ${failures.length} of ${withImages.length} screenshots couldn't be downloaded:\n${failures.join("\n")}`);
+  }
+}
+
+// VIEW MODULE: this module's confirmed instances, checked against the Confirmed tab on the page.
+async function exportModuleWithScreenshots(reportID, moduleID) {
+  const panel = document.querySelector("#MODULE_TAB_CONFIRMED-content") || document;
+  const baseName = exportModuleSafeFileName(`Module ${moduleID}`);
+  await exportInstancesWithScreenshots({
+    reportID,
+    columnSearch: { module_name: moduleID, instance_state: EXPORT_MODULE_CONFIRMED_STATE },
+    zipName: baseName,
+    excelName: baseName,
+    pageUrls: exportModulePageScreenshotUrls(panel),
+    checkRows: (rows) => {
+      const otherModuleRows = rows.filter((row) => String(row.module_id) !== String(moduleID));
+      if (otherModuleRows.length) {
+        throw new Error(`AMP returned ${otherModuleRows.length} instances from other modules, so the module filter didn't work.`);
+      }
+      const visibleIds = exportModuleVisibleInstanceIds(panel);
+      const serverIds = new Set(rows.map((row) => String(row.instance_id)));
+      const missingFromServer = [...visibleIds].filter((id) => !serverIds.has(id));
+      const notOnPage = [...serverIds].filter((id) => !visibleIds.has(id));
+      if (visibleIds.size && (missingFromServer.length || notOnPage.length)) {
+        throw new Error(
+          `AMP's list doesn't match the Confirmed tab (${serverIds.size} from AMP, ${visibleIds.size} on the page). Missing from AMP: ${missingFromServer.join(", ") || "none"}; not on the page: ${notOnPage.join(", ") || "none"}.`
+        );
+      }
+    },
+  });
+}
+
+const EXPORT_MODULE_MENU_ITEM_TEXT = "Export with screenshots";
+const EXPORT_MODULE_MENU_ITEM_ATTRIBUTE = "data-kpm-action";
+const EXPORT_MODULE_MENU_ITEM_ACTION = "export-module-screenshots";
+
+const EXPORT_MODULE_MENU_SELECTOR = '[id="edit-menu-links"]';
+const EXPORT_MODULE_MENU_TRIGGER_SELECTOR = 'a.accMenu[data-src="edit-menu-links"]';
+const EXPORT_MODULE_MENU_ITEM_SELECTOR = `a[${EXPORT_MODULE_MENU_ITEM_ATTRIBUTE}="${EXPORT_MODULE_MENU_ITEM_ACTION}"]`;
+
+// Add the export item to a rendered Edit menu (ul#edit-menu-links), right after
+// "Excel Report", copying the menu's ARIA setup (role, roving tabindex, aria-owns,
+// aria-posinset/aria-setsize) so screen readers count it as one of the menu's items.
+function exportModuleAddMenuItem(menuList) {
+  if (menuList.querySelector(EXPORT_MODULE_MENU_ITEM_SELECTOR)) return;
+
+  const items = Array.from(menuList.children);
+  const referenceItem =
+    items.find((li) => /mode=excel/.test(li.querySelector("a")?.getAttribute("href") || "")) ||
+    items[items.length - 1];
+  const referenceLink = referenceItem?.querySelector("a");
+
+  const item = document.createElement("li");
+  if (referenceItem?.hasAttribute("role")) item.setAttribute("role", referenceItem.getAttribute("role"));
+  const link = document.createElement("a");
+  link.href = "#";
+  link.className = "link";
+  link.id = "kpm-export-module-screenshots";
+  link.setAttribute(EXPORT_MODULE_MENU_ITEM_ATTRIBUTE, EXPORT_MODULE_MENU_ITEM_ACTION);
+  link.textContent = EXPORT_MODULE_MENU_ITEM_TEXT;
+  // Let the text wrap so this item never makes the menu wider than AMP's own items.
+  link.style.whiteSpace = "normal";
+  if (referenceLink?.getAttribute("role") === "menuitem") {
+    link.setAttribute("role", "menuitem");
+    link.tabIndex = -1;
+  }
+  item.append(link);
+  if (referenceItem) {
+    referenceItem.after(item);
+  } else {
+    menuList.append(item);
+  }
+
+  const owns = (menuList.getAttribute("aria-owns") || "").split(/\s+/).filter(Boolean);
+  if (owns.length) {
+    const referenceIndex = owns.indexOf(referenceLink?.id);
+    owns.splice(referenceIndex >= 0 ? referenceIndex + 1 : owns.length, 0, link.id);
+    menuList.setAttribute("aria-owns", owns.join(" "));
+  }
+  const menuItems = menuList.querySelectorAll('a[role="menuitem"]');
+  menuItems.forEach((menuItem, index) => {
+    if (!menuItem.hasAttribute("aria-posinset")) return;
+    menuItem.setAttribute("aria-posinset", String(index + 1));
+    menuItem.setAttribute("aria-setsize", String(menuItems.length));
+  });
+}
+
+// Close the Edit menu and put focus back on its pen icon, as the menu's own items do.
+function exportModuleCloseMenu(menuList) {
+  menuList.closest('[role="application"]')?.querySelector("a.accDCCloseCls")?.click();
+  setTimeout(() => {
+    if (!document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected) {
+      document.querySelector(EXPORT_MODULE_MENU_TRIGGER_SELECTOR)?.focus();
+    }
+  }, 0);
+}
+
+// The menu script only knows the items it rendered, so handle the keys that move onto,
+// off, or act on the export item. Runs in the capture phase, before the menu's handlers.
+function exportModuleHandleMenuKeydown(event) {
+  const current = event.target.closest?.(`${EXPORT_MODULE_MENU_SELECTOR} a[role="menuitem"]`);
+  if (!current) return;
+  const menuList = current.closest(EXPORT_MODULE_MENU_SELECTOR);
+  const items = Array.from(menuList.querySelectorAll('a[role="menuitem"]'));
+  const index = items.indexOf(current);
+  const onExportItem = current.matches(EXPORT_MODULE_MENU_ITEM_SELECTOR);
+
+  let target = null;
+  if (event.key === "ArrowDown") target = items[(index + 1) % items.length];
+  else if (event.key === "ArrowUp") target = items[(index - 1 + items.length) % items.length];
+  else if (onExportItem && event.key === "Home") target = items[0];
+  else if (onExportItem && event.key === "End") target = items[items.length - 1];
+
+  if (target && (onExportItem || target.matches(EXPORT_MODULE_MENU_ITEM_SELECTOR))) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    current.tabIndex = -1;
+    target.tabIndex = 0;
+    target.focus();
+  } else if (onExportItem && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    current.click();
+  } else if (onExportItem && event.key === "Escape") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    exportModuleCloseMenu(menuList);
+  }
+}
+
+// VIEW MODULE: Add "Export module with screenshots" to the module's Edit (pen icon) menu.
+// AMP builds that menu each time it opens and removes it when it closes, so watch the page
+// and add the item every time the menu appears.
+function addExportModuleWithScreenshotsButton(reportID, moduleID) {
+  const addToOpenMenus = () => {
+    document.querySelectorAll(EXPORT_MODULE_MENU_SELECTOR).forEach(exportModuleAddMenuItem);
+  };
+  addToOpenMenus();
+  new MutationObserver((mutations) => {
+    if (mutations.some((mutation) => mutation.addedNodes.length)) addToOpenMenus();
+  }).observe(document.body, { childList: true, subtree: true });
+
+  document.addEventListener("keydown", exportModuleHandleMenuKeydown, true);
+
+  let running = false;
+  document.addEventListener(
+    "click",
+    async (event) => {
+      const clicked = event.target.closest(EXPORT_MODULE_MENU_ITEM_SELECTOR);
+      if (!clicked) return;
+      event.preventDefault();
+      const menuList = clicked.closest(EXPORT_MODULE_MENU_SELECTOR);
+      if (menuList) exportModuleCloseMenu(menuList);
+      if (running) return;
+      running = true;
+      try {
+        await exportModuleWithScreenshots(reportID, moduleID);
+      } catch (error) {
+        console.error(`${EXPORT_MODULE_LOG_PREFIX} export failed`, error);
+      } finally {
+        running = false;
+      }
+    },
+    true
+  );
+}
+
+/* VIEW ALL INSTANCES: a menu button (down-facing triangle) next to the table's "Excel"
+   button, with one item, "Excel with screenshots", that exports every confirmed instance in
+   the report, whatever the table is filtered to. A big report can have hundreds of
+   screenshots, so a modal dialog shows progress and can cancel the export. */
+
+const EXPORT_ALL_BUTTON_ID = "kpm-export-all-button";
+const EXPORT_ALL_MENU_ID = "kpm-export-all-menu";
+const EXPORT_ALL_DIALOG_ID = "kpm-export-all-dialog";
+const EXPORT_ALL_MENU_ITEM_TEXT = "Excel with screenshots";
+
+// File names for the whole-report export.
+// The page heading is "<report name> - View All Instances", and the report name already
+// carries the year when there is one (e.g. "Continuum Design System - 2026").
+function exportAllNames(reportID) {
+  const heading = document.querySelector("#pageContentHeader, h1")?.textContent || "";
+  const reportName = heading.replace(/\s*-\s*View All Instances\s*$/i, "").trim();
+  const baseName = exportModuleSafeFileName(reportName || `Report ${reportID}`);
+  return { zipName: baseName, excelName: `${baseName} - Issues List` };
+}
+
+function exportAllMenuItems() {
+  return Array.from(document.querySelectorAll(`#${EXPORT_ALL_MENU_ID} [role="menuitem"]`));
+}
+
+function exportAllOpenMenu(button, menu) {
+  const rect = button.getBoundingClientRect();
+  menu.style.top = `${rect.bottom + window.scrollY}px`;
+  menu.style.left = `${rect.left + window.scrollX}px`;
+  menu.hidden = false;
+  button.setAttribute("aria-expanded", "true");
+  exportAllMenuItems()[0]?.focus();
+}
+
+function exportAllCloseMenu(button, menu, returnFocus) {
+  if (menu.hidden) return;
+  menu.hidden = true;
+  button.setAttribute("aria-expanded", "false");
+  if (returnFocus) button.focus();
+}
+
+// The progress dialog, made once and reused.
+function exportAllDialog() {
+  let dialog = document.getElementById(EXPORT_ALL_DIALOG_ID);
+  if (dialog) return dialog;
+  dialog = document.createElement("dialog");
+  dialog.id = EXPORT_ALL_DIALOG_ID;
+  dialog.setAttribute("aria-labelledby", `${EXPORT_ALL_DIALOG_ID}-title`);
+  dialog.style.minWidth = "24em";
+  dialog.innerHTML = `
+    <h2 id="${EXPORT_ALL_DIALOG_ID}-title">Exporting with screenshots</h2>
+    <p id="${EXPORT_ALL_DIALOG_ID}-phase" aria-live="polite"></p>
+    <progress id="${EXPORT_ALL_DIALOG_ID}-progress" aria-labelledby="${EXPORT_ALL_DIALOG_ID}-phase" style="width: 100%;"></progress>
+    <p id="${EXPORT_ALL_DIALOG_ID}-count"></p>
+    <button type="button" id="${EXPORT_ALL_DIALOG_ID}-action">Cancel</button>`;
+  document.body.append(dialog);
+  return dialog;
+}
+
+async function exportAllRun(reportID, button) {
+  const dialog = exportAllDialog();
+  const phaseText = dialog.querySelector(`#${EXPORT_ALL_DIALOG_ID}-phase`);
+  const progress = dialog.querySelector(`#${EXPORT_ALL_DIALOG_ID}-progress`);
+  const countText = dialog.querySelector(`#${EXPORT_ALL_DIALOG_ID}-count`);
+  const actionButton = dialog.querySelector(`#${EXPORT_ALL_DIALOG_ID}-action`);
+  const controller = new AbortController();
+  let finished = false;
+
+  const closeDialog = () => {
+    dialog.close();
+    button.focus();
+  };
+  const cancel = () => {
+    if (finished) {
+      closeDialog();
+      return;
+    }
+    if (controller.signal.aborted) return;
+    controller.abort();
+    phaseText.textContent = "Cancelling…";
+    actionButton.disabled = true;
+  };
+  actionButton.onclick = cancel;
+  // Esc asks to cancel rather than hiding a dialog whose export is still running.
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    cancel();
+  };
+
+  actionButton.textContent = "Cancel";
+  actionButton.disabled = false;
+  progress.hidden = false;
+  progress.removeAttribute("value");
+  countText.textContent = "";
+  phaseText.textContent = "Getting the instance list…";
+  dialog.showModal();
+  actionButton.focus();
+
+  const phaseMessages = {
+    list: "Getting the instance list…",
+    excel: "Getting the Excel file…",
+    zip: "Building the zip file…",
+  };
+  let lastPhase = "list";
+  const onProgress = ({ phase, done, total }) => {
+    if (phase === "screenshots") {
+      // Announce the phase once; the count updates silently.
+      if (lastPhase !== "screenshots") phaseText.textContent = `Downloading ${total} screenshots…`;
+      progress.max = total || 1;
+      progress.value = done;
+      countText.textContent = `${done} of ${total}`;
+    } else {
+      phaseText.textContent = phaseMessages[phase];
+      progress.removeAttribute("value");
+      countText.textContent = "";
+    }
+    lastPhase = phase;
+  };
+
+  try {
+    await exportInstancesWithScreenshots({
+      reportID,
+      columnSearch: { module_name: "-1", instance_state: EXPORT_MODULE_CONFIRMED_STATE },
+      ...exportAllNames(reportID),
+      onProgress,
+      signal: controller.signal,
+    });
+    finished = true;
+    closeDialog();
+  } catch (error) {
+    finished = true;
+    if (error.name === "AbortError") {
+      closeDialog();
+      return;
+    }
+    console.error(`${EXPORT_MODULE_LOG_PREFIX} export failed`, error);
+    progress.hidden = true;
+    countText.textContent = "";
+    phaseText.textContent = `Export failed: ${error.message} Details are in the browser console.`;
+    actionButton.textContent = "Close";
+    actionButton.disabled = false;
+    actionButton.focus();
+  }
+}
+
+// Add the menu button after the table's "Excel" button. DataTables builds its buttons after
+// the page loads, so keep watching until they're there.
+function addExportAllWithScreenshotsButton(reportID) {
+  let running = false;
+
+  const tryAdd = () => {
+    if (document.getElementById(EXPORT_ALL_BUTTON_ID)) return true;
+    const excelButton = Array.from(
+      document.querySelectorAll("#instances_wrapper .dt-buttons .dt-button")
+    ).find((el) => el.textContent.trim() === "Excel");
+    if (!excelButton) return false;
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = EXPORT_ALL_BUTTON_ID;
+    button.className = "dt-button";
+    button.setAttribute("aria-haspopup", "menu");
+    button.setAttribute("aria-expanded", "false");
+    button.setAttribute("aria-controls", EXPORT_ALL_MENU_ID);
+    button.setAttribute("aria-label", "More Excel exports");
+    button.innerHTML =
+      '<svg aria-hidden="true" focusable="false" viewBox="0 0 320 512" width="0.625em" height="1em"><path fill="currentColor" d="M31.3 192h257.3c17.8 0 26.7 21.5 14.1 34.1L174.1 354.8c-7.8 7.8-20.5 7.8-28.3 0L17.2 226.1C4.6 213.5 13.5 192 31.3 192z"></path></svg>';
+    excelButton.after(button);
+
+    const menu = document.createElement("ul");
+    menu.id = EXPORT_ALL_MENU_ID;
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-labelledby", EXPORT_ALL_BUTTON_ID);
+    menu.hidden = true;
+    menu.style.cssText =
+      "position: absolute; z-index: 1000; margin: 0; padding: 0.25em 0; list-style: none; background: #fff; border: 1px solid #999; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);";
+    const item = document.createElement("li");
+    item.setAttribute("role", "none");
+    const link = document.createElement("a");
+    link.href = "#";
+    link.setAttribute("role", "menuitem");
+    link.tabIndex = -1;
+    link.textContent = EXPORT_ALL_MENU_ITEM_TEXT;
+    link.style.cssText = "display: block; padding: 0.25em 1em; white-space: nowrap;";
+    item.append(link);
+    menu.append(item);
+    document.body.append(menu);
+
+    const runExport = () => {
+      exportAllCloseMenu(button, menu, true);
+      if (running) return;
+      running = true;
+      exportAllRun(reportID, button).finally(() => {
+        running = false;
+      });
+    };
+
+    button.addEventListener("click", () => {
+      if (menu.hidden) exportAllOpenMenu(button, menu);
+      else exportAllCloseMenu(button, menu, false);
+    });
+    button.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        exportAllOpenMenu(button, menu);
+        if (event.key === "ArrowUp") exportAllMenuItems().at(-1)?.focus();
+      }
+    });
+    menu.addEventListener("click", (event) => {
+      if (!event.target.closest('[role="menuitem"]')) return;
+      event.preventDefault();
+      runExport();
+    });
+    menu.addEventListener("keydown", (event) => {
+      const items = exportAllMenuItems();
+      const index = items.indexOf(document.activeElement);
+      let target = null;
+      if (event.key === "ArrowDown") target = items[(index + 1) % items.length];
+      else if (event.key === "ArrowUp") target = items[(index - 1 + items.length) % items.length];
+      else if (event.key === "Home") target = items[0];
+      else if (event.key === "End") target = items[items.length - 1];
+      else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        runExport();
+        return;
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        exportAllCloseMenu(button, menu, true);
+        return;
+      } else if (event.key === "Tab") {
+        // Close and let Tab continue from the menu button.
+        exportAllCloseMenu(button, menu, true);
+        return;
+      }
+      if (target) {
+        event.preventDefault();
+        target.focus();
+      }
+    });
+    // Close when focus or a click lands anywhere outside the button and menu.
+    document.addEventListener("pointerdown", (event) => {
+      if (!button.contains(event.target) && !menu.contains(event.target)) {
+        exportAllCloseMenu(button, menu, false);
+      }
+    });
+    menu.addEventListener("focusout", (event) => {
+      if (!menu.contains(event.relatedTarget) && event.relatedTarget !== button) {
+        exportAllCloseMenu(button, menu, false);
+      }
+    });
+    return true;
+  };
+
+  if (tryAdd()) return;
+  const observer = new MutationObserver(() => {
+    if (tryAdd()) observer.disconnect();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+}
 function updateInstancesTable() {
   // INJECT WARNINGS FOR EACH BEST PRACTICE
   if (!getCookieValue("kpmPref-bpWarnings")) {
@@ -15348,6 +16106,8 @@ function viewInstances() {
   $("#instances").on("draw.dt", function () {
     updateInstancesTable();
   });
+
+  addExportAllWithScreenshotsButton(getID(location.href, "report_id"));
 }
 /* View Module Specific Functions */
 
@@ -15620,6 +16380,7 @@ function viewModule(reportID, moduleID) {
   $("a[onclick*='modal_edit_report_instances']").attr("accesskey", "z");
   $("a[onclick*='modal_delete_report_instances']").attr("accesskey", "x");
   $("ul[class='a11y-tabs-list']").append(viewModuleMark(moduleID));
+  addExportModuleWithScreenshotsButton(reportID, moduleID);
   // ALWAYS ON: This makes the thumbnails retain their shape rather than being forced into a square
   $("table[id*='view_module'] img").attr("height", "auto");
 
