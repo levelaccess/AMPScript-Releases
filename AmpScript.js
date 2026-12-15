@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The AMP Script - Adds some much needed functionality to AMP.
 // @namespace    http://tampermonkey.net/
-// @version      7.5.0
+// @version      7.6.0
 // @description  The AMP Script - Adds some much needed functionality to AMP.
 // @author       Level Access
 // @match        *.levelaccess.net/index.php*
@@ -1564,20 +1564,16 @@ function dataCustom() {
       name: "Adobe",
     },
     {
+      id: "custom-bank-of-america",
+      name: "Bank of America",
+    },
+    {
       id: "custom-pdf",
       name: "Software/PDF (No code)",
     },
     {
       id: "custom-wf",
       name: "Wells Fargo",
-    },
-    {
-      id: "custom-progressive-apq",
-      name: "Progressive APQ (Agency Portfolio Quoting)",
-    },
-    {
-      id: "custom-progressive-dq-inc-mobile",
-      name: "Progressive DQ (Direct Quoting), inc. mobile browsers",
     },
     {
       id: "custom-salesforce",
@@ -9770,6 +9766,72 @@ function dataSchemas() {
       },
     ],
     [
+      "bank-of-america",
+      {
+        description: [
+          {
+            appearsByDefault: true,
+            instructions: "",
+            mapsTo: ["issue"],
+            name: "Issue",
+            requiredToExist: true,
+            requiredToHaveCode: false,
+            requiredToHaveContent: true,
+          },
+          {
+            appearsByDefault: true,
+            instructions: "",
+            mapsTo: ["impact"],
+            name: "User Impact",
+            requiredToExist: true,
+            requiredToHaveCode: false,
+            requiredToHaveContent: true,
+          },
+        ],
+        note: [
+          {
+            appearsByDefault: true,
+            instructions: "",
+            mapsTo: ["recommendation"],
+            name: "Recommendation",
+            requiredToExist: true,
+            requiredToHaveCode: false,
+            requiredToHaveContent: true,
+          },
+          {
+            appearsByDefault: true,
+            instructions: "",
+            mapsTo: ["compliantExample"],
+            name: "Code Example",
+            requiredToExist: false,
+            requiredToHaveCode: true,
+            requiredToHaveContent: true,
+          },
+          {
+            appearsByDefault: true,
+            instructions: "",
+            mapsTo: ["stepsToReproduce"],
+            name: "Steps to Recreate",
+            requiredToExist: true,
+            requiredToHaveCode: false,
+            requiredToHaveContent: true,
+          },
+          {
+            appearsByDefault: false,
+            instructions: "",
+            mapsTo: [],
+            name: "Recommended Reading",
+            requiredToExist: false,
+            requiredToHaveCode: false,
+            requiredToHaveContent: true,
+          },
+        ],
+        thumbnail: {
+          required: false,
+        },
+      },
+    ],
+    [
       "cloverGo-mobile",
       {
         description: [
@@ -9929,7 +9991,7 @@ function dataSchemas() {
         // Override the default reading options with Disney-specific reading options.
         // This value is the name of a function that returns data in the same format as dataReading() (in dataReading.js).
         // See dataReadingDisney.js for these Disney-specific reading options.
-        readingOptions: dataReadingDisney
+        readingOptions: dataReadingDisney,
       },
     ],
     [
@@ -10162,15 +10224,6 @@ function dataSchemas() {
             requiredToHaveCode: true,
             requiredToHaveContent: true,
           },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["stepsToReproduce"],
-            name: "Steps to Reproduce",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
         ],
         note: [
           {
@@ -10234,172 +10287,6 @@ function dataSchemas() {
         ],
         thumbnail: {
           required: true,
-        },
-      },
-    ],
-    [
-      "progressiveAPQ",
-      {
-        description: [
-          {
-            appearsByDefault: true,
-            instructions:
-              "** When using AMPScript template text, be sure to make the issue description specific, and include ALL instances that you observe on the page **",
-            mapsTo: ["issue"],
-            name: "Issue",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["impact"],
-            name: "User Impact",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions:
-              "** Describe how a developer can reproduce the issue, including whether to use ANDI, JAWS, or some other tool. **",
-            mapsTo: ["stepsToReproduce"],
-            name: "Steps to Reproduce",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions:
-              "** Pick only one:\nManually detected violation\nGuided Automatic (with Manual Review) violation\nAutomatically detected violation\n**",
-            mapsTo: [],
-            name: "Type",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["codeReference"],
-            name: "Code Reference",
-            requiredToExist: false,
-            requiredToHaveCode: true,
-            requiredToHaveContent: true,
-          },
-        ],
-        note: [
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["recommendation"],
-            name: "Recommendation",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["compliantExample"],
-            name: "Compliant Code Example",
-            requiredToExist: false,
-            requiredToHaveCode: true,
-            requiredToHaveContent: true,
-          },
-        ],
-        thumbnail: {
-          required: false,
-        },
-      },
-    ],
-    [
-      "progressiveDQ",
-      {
-        description: [
-          {
-            appearsByDefault: true,
-            instructions:
-              "** When using AMPScript template text, be sure to make the issue description specific, and include ALL instances that you observe on the page **",
-            mapsTo: ["issue"],
-            name: "Issue",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["impact"],
-            name: "User Impact",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions:
-              "** Describe how a developer can reproduce the issue, including whether to use ANDI, JAWS, or some other tool. **",
-            mapsTo: ["stepsToReproduce"],
-            name: "Steps to Reproduce",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions:
-              "** Pick only one:\nManually detected violation\nGuided Automatic (with Manual Review) violation\nAutomatically detected violation\n**",
-            mapsTo: [],
-            name: "Type",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions:
-              "** Pick one or more (but this whole section can be omitted for desktop-only issues):\niOS with Safari browser\nAndroid with Chrome browser\nWindows with Chrome browser\n**",
-            mapsTo: [],
-            name: "Platform",
-            requiredToExist: false,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["codeReference"],
-            name: "Code Reference",
-            requiredToExist: false,
-            requiredToHaveCode: true,
-            requiredToHaveContent: true,
-          },
-        ],
-        note: [
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["recommendation"],
-            name: "Recommendation",
-            requiredToExist: true,
-            requiredToHaveCode: false,
-            requiredToHaveContent: true,
-          },
-          {
-            appearsByDefault: true,
-            instructions: "",
-            mapsTo: ["compliantExample"],
-            name: "Compliant Code Example",
-            requiredToExist: false,
-            requiredToHaveCode: true,
-            requiredToHaveContent: true,
-          },
-        ],
-        thumbnail: {
-          required: false,
         },
       },
     ],
@@ -11763,6 +11650,8 @@ function getSchema() {
   let currentSchema = {};
   if (getCookieValue("kpmCustom-custom-adobe")) {
     currentSchema = schemaMap.get("adobe");
+  } else if (getCookieValue("kpmCustom-custom-bank-of-america")) {
+    currentSchema = schemaMap.get("bank-of-america");
   } else if (getCookieValue("kpmCustom-custom-cloverGo-mobile")) {
     currentSchema = schemaMap.get("cloverGo-mobile");
   } else if (getCookieValue("kpmCustom-custom-disney")) {
@@ -11777,10 +11666,6 @@ function getSchema() {
     currentSchema = schemaMap.get("pod-web");
   } else if (getCookieValue("kpmCustom-custom-pod-mobile")) {
     currentSchema = schemaMap.get("pod-mobile");
-  } else if (getCookieValue("kpmCustom-custom-progressive-apq")) {
-    currentSchema = schemaMap.get("progressiveAPQ");
-  } else if (getCookieValue("kpmCustom-custom-progressive-dq-inc-mobile")) {
-    currentSchema = schemaMap.get("progressiveDQ");
   } else if (getCookieValue("kpmCustom-custom-salesforce")) {
     currentSchema = schemaMap.get("salesforce");
   } else if (getCookieValue("kpmCustom-custom-thomsonReuters")) {
@@ -12445,18 +12330,6 @@ function formatNote(boilerplate) {
     }
   });
 
-  /* Boilerplate modifications for specific clients. Please use sparingly.
-   * Creating a schema should be sufficient for most clients. */
-  if (
-    getCookieValue("kpmCustom-custom-progressive-apq") ||
-    getCookieValue("kpmCustom-custom-progressive-dq-inc-mobile")
-  ) {
-    output = output.replace(
-      "\n\n[Compliant Code Example]",
-      "\n\n** When using AMPScript template text here, be sure that the recommendation is specific, usually by editing the following line: **\n\nIn this case, {designers OR developers} must ...\n\n[Compliant Code Example]"
-    );
-  }
-
   output = output.trim();
   return output;
 }
@@ -12929,18 +12802,6 @@ function convertColorContrastTextFromAE(noteTextFromAE) {
   return colorContrastTextAll;
 }
 
-function stripAngularFeatures(codeText) {
-  let editedText = codeText;
-  if (editedText) {
-    editedText = editedText.replaceAll(/ _ngcontent\-\w+\-\w+\=\"\"/g, "");
-    editedText = editedText.replaceAll(/ _nghost\-\w+\-\w+\=\"\"/g, "");
-    editedText = editedText.replaceAll(/\<\!\-\-\-\-\>/g, "");
-  }
-
-  // TODO: It seems like this function should return the edited text instead of the original codeText
-  return codeText;
-}
-
 // This is the function for the Add Instance module.
 function addEditor(reportID) {
   if (
@@ -13034,12 +12895,6 @@ function addEditor(reportID) {
     $("#addLangBlank").on("click", () => {
       let origVal = $("textarea[id*='element']:first").val();
       let newText = formatDescription({});
-      if (
-        getCookieValue("kpmCustom-custom-progressive-apq") ||
-        getCookieValue("kpmCustom-custom-progressive-dq-inc-mobile")
-      ) {
-        origVal = stripAngularFeatures(origVal);
-      }
       newText += origVal;
       const origVal2 = $("textarea[id*='attribute']:first")
         .add("textarea[id*='note']:first")
@@ -13100,17 +12955,6 @@ function addEditor(reportID) {
         }
       }
 
-      // Change some wording for Progressive.
-      if (
-        getCookieValue("kpmCustom-custom-progressive-apq") ||
-        getCookieValue("kpmCustom-custom-progressive-dq-inc-mobile")
-      ) {
-        boilerplate.issue = boilerplate.issue.replaceAll(
-          "Examples include:",
-          "Specific instances are:"
-        );
-      }
-
       // Customize steps to reproduce for Disney
       if (
         getCookieValue("kpmCustom-custom-disney") ||
@@ -13161,16 +13005,6 @@ function addEditor(reportID) {
           "/>",
           ">"
         );
-
-        // For Progressive, get rid of Angular cruft
-        if (
-          getCookieValue("kpmCustom-custom-progressive-apq") ||
-          getCookieValue("kpmCustom-custom-progressive-dq-inc-mobile")
-        ) {
-          boilerplate.codeReference = stripAngularFeatures(
-            boilerplate.codeReference
-          );
-        }
 
         // Try to format it, otherwise do nothing
         try {
@@ -16106,8 +15940,6 @@ function viewInstances() {
   $("#instances").on("draw.dt", function () {
     updateInstancesTable();
   });
-
-  addExportAllWithScreenshotsButton(getID(location.href, "report_id"));
 }
 /* View Module Specific Functions */
 
@@ -16380,7 +16212,9 @@ function viewModule(reportID, moduleID) {
   $("a[onclick*='modal_edit_report_instances']").attr("accesskey", "z");
   $("a[onclick*='modal_delete_report_instances']").attr("accesskey", "x");
   $("ul[class='a11y-tabs-list']").append(viewModuleMark(moduleID));
-  addExportModuleWithScreenshotsButton(reportID, moduleID);
+  if (window.location.href.startsWith("https://amp.aws.levelaccess.net/")) {
+    addExportModuleWithScreenshotsButton(reportID, moduleID);
+  }
   // ALWAYS ON: This makes the thumbnails retain their shape rather than being forced into a square
   $("table[id*='view_module'] img").attr("height", "auto");
 
